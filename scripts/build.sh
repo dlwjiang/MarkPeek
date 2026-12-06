@@ -14,6 +14,8 @@ TARGET="${ARCH}-apple-macosx14.0"
 
 CORE_SOURCES=(
   "$ROOT_DIR/Sources/MarkPeekCore/Config.swift"
+  "$ROOT_DIR/Sources/MarkPeekCore/DocumentLoader.swift"
+  "$ROOT_DIR/Sources/MarkPeekCore/PluginStatus.swift"
   "$ROOT_DIR/Sources/MarkPeekCore/ImageResolver.swift"
   "$ROOT_DIR/Sources/MarkPeekCore/SyntaxHighlighter.swift"
   "$ROOT_DIR/Sources/MarkPeekCore/MarkdownParser.swift"
@@ -35,6 +37,8 @@ swiftc \
   -target "$TARGET" \
   -module-name MarkPeekPreview \
   -framework Foundation \
+  -framework CoreGraphics \
+  -framework ImageIO \
   -framework QuickLook \
   -framework QuickLookUI \
   -framework UniformTypeIdentifiers \
@@ -54,6 +58,8 @@ swiftc \
   -target "$TARGET" \
   -module-name MarkPeek \
   -framework AppKit \
+  -framework CoreGraphics \
+  -framework ImageIO \
   -framework WebKit \
   -framework UniformTypeIdentifiers \
   "${CORE_SOURCES[@]}" \

@@ -27,12 +27,15 @@ public struct RenderedMarkdown: Sendable {
     public let bodyHTML: String
     public let title: String?
     public let frontmatter: [FrontmatterEntry]
-    public let stats: DocumentStats
+    public let stats: DocumentStats?
     public let attachments: [ResolvedImageAttachment]
+    public let wasOutputTruncated: Bool
 }
 
 public final class MarkdownRenderer {
     public let config: MarkPeekConfig
+
+    public static let defaultMaxOutputBytes = 4 * 1024 * 1024 // 4 MiB HTML cap
 
     public init(config: MarkPeekConfig = .default) {
         self.config = config
@@ -42,58 +45,87 @@ public final class MarkdownRenderer {
         markdown rawInput: String,
         fileName: String? = nil,
         baseDirectory: URL? = nil,
-        embedMode: ImageEmbedMode = .cidAttachment
+        embedMode: ImageEmbedMode = .cidAttachment,
+        inputTruncationNotice: String? = nil,
+        maxOutputBytes: Int = defaultMaxOutputBytes,
+        retainBodyHTML: Bool = true
     ) -> RenderedMarkdown {
-        let normalized = rawInput
-            .replacingOccurrences(of: "\r\n", with: "\n")
-            .replacingOccurrences(of: "\r", with: "\n")
+        let normalized: String
+        if rawInput.contains("\r") {
+            normalized = rawInput
+                .replacingOccurrences(of: "\r\n", with: "\n")
+                .replacingOccurrences(of: "\r", with: "\n")
+        } else {
+            normalized = rawInput
+        }
 
         let resolver = ImageResolver(baseDirectory: baseDirectory, config: config, embedMode: embedMode)
-        let (frontmatter, contentAfterFrontmatter) = parseFrontmatter(normalized)
+        let (frontmatter, bodyStartIndex) = parseFrontmatterPrefix(normalized)
+        let contentSlice = normalized[bodyStartIndex...]
 
-        let stats = computeStats(contentAfterFrontmatter)
-        let (cleanedLines, linkRefs, footnotes) = extractDefinitions(from: contentAfterFrontmatter)
+        let stats: DocumentStats? = config.showDocumentStats ? computeStats(contentSlice) : nil
+        let (cleanedLines, linkRefs, footnotes) = extractDefinitions(from: contentSlice)
 
         let parser = BlockParser(
             lines: cleanedLines,
             linkRefs: linkRefs,
-            imageResolver: resolver
+            imageResolver: resolver,
+            maxOutputBytes: maxOutputBytes
         )
         var bodyHTML = parser.parseDocument()
 
-        if !footnotes.isEmpty {
-            bodyHTML += renderFootnotesSection(footnotes, linkRefs: linkRefs, imageResolver: resolver)
+        if !footnotes.isEmpty && !parser.outputBudgetExhausted {
+            let fnHTML = renderFootnotesSection(footnotes, linkRefs: linkRefs, imageResolver: resolver)
+            if bodyHTML.utf8.count + fnHTML.utf8.count <= maxOutputBytes {
+                bodyHTML += fnHTML
+            } else {
+                parser.outputBudgetExhausted = true
+            }
         }
 
         let detectedTitle = frontmatter.first(where: { $0.key.lowercased() == "title" })?.value
             ?? parser.firstHeadingTitle
             ?? fileName
 
+        var notices: [String] = []
+        if let inputTruncationNotice, !inputTruncationNotice.isEmpty {
+            notices.append(inputTruncationNotice)
+        }
+        if parser.outputBudgetExhausted {
+            notices.append("Preview output reached the safety size limit and was truncated to keep Quick Look fast and responsive.")
+        }
+        let combinedNotice = notices.isEmpty ? nil : notices.joined(separator: " ")
+
         let fullHTML = HTMLTheme.wrapDocument(
             bodyHTML: bodyHTML,
             title: detectedTitle ?? fileName ?? "Markdown",
             fileName: fileName,
             frontmatter: config.showFrontmatter ? frontmatter : [],
-            stats: config.showDocumentStats ? stats : nil,
+            stats: stats,
+            truncationNotice: combinedNotice,
             config: config
         )
 
         return RenderedMarkdown(
             html: fullHTML,
-            bodyHTML: bodyHTML,
+            bodyHTML: retainBodyHTML ? bodyHTML : "",
             title: detectedTitle,
             frontmatter: frontmatter,
             stats: stats,
-            attachments: resolver.attachments
+            attachments: resolver.attachments,
+            wasOutputTruncated: parser.outputBudgetExhausted
         )
     }
 
-    private func computeStats(_ text: String) -> DocumentStats {
-        let lines = text.split(separator: "\n", omittingEmptySubsequences: false).count
+    private func computeStats(_ text: Substring) -> DocumentStats {
+        var lines = 1
         var words = 0
         var inWord = false
-        for ch in text {
-            if ch.isLetter || ch.isNumber {
+        for scalar in text.unicodeScalars {
+            if scalar == "\n" {
+                lines += 1
+                inWord = false
+            } else if CharacterSet.alphanumerics.contains(scalar) {
                 if !inWord {
                     words += 1
                     inWord = true
@@ -106,29 +138,48 @@ public final class MarkdownRenderer {
         return DocumentStats(wordCount: words, lineCount: lines, readingMinutes: minutes)
     }
 
-    private func parseFrontmatter(_ text: String) -> ([FrontmatterEntry], String) {
-        let lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
-        guard let first = lines.first?.trimmingCharacters(in: .whitespaces),
-              first == "---" || first == "+++" else {
-            return ([], text)
+    /// Inspects only the first <=120 lines without splitting the whole document.
+    private func parseFrontmatterPrefix(_ text: String) -> ([FrontmatterEntry], String.Index) {
+        guard text.hasPrefix("---") || text.hasPrefix("+++") else {
+            return ([], text.startIndex)
         }
 
-        let delimiter = first
+        let delimiter = String(text.prefix(3))
         let isTOML = delimiter == "+++"
-        var endIndex: Int?
-        for idx in 1..<min(lines.count, 120) {
-            let trimmed = lines[idx].trimmingCharacters(in: .whitespaces)
+
+        // Collect at most 120 lines from the start of the string
+        var lines: [(String, String.Index)] = [] // (line, indexAfterLineNewline)
+        var cursor = text.startIndex
+        while cursor < text.endIndex && lines.count < 120 {
+            if let nl = text[cursor...].firstIndex(of: "\n") {
+                let nextIdx = text.index(after: nl)
+                lines.append((String(text[cursor..<nl]), nextIdx))
+                cursor = nextIdx
+            } else {
+                lines.append((String(text[cursor...]), text.endIndex))
+                cursor = text.endIndex
+            }
+        }
+
+        guard let firstLine = lines.first?.0.trimmingCharacters(in: .whitespaces),
+              firstLine == delimiter else {
+            return ([], text.startIndex)
+        }
+
+        var closingIndex: Int?
+        for idx in 1..<lines.count {
+            let trimmed = lines[idx].0.trimmingCharacters(in: .whitespaces)
             if trimmed == delimiter || (!isTOML && trimmed == "...") {
-                endIndex = idx
+                closingIndex = idx
                 break
             }
         }
 
-        guard let closing = endIndex, closing > 1 else {
-            return ([], text)
+        guard let closing = closingIndex, closing > 1 else {
+            return ([], text.startIndex)
         }
 
-        let fmLines = Array(lines[1..<closing])
+        let fmLines = lines[1..<closing].map(\.0)
         var entries: [FrontmatterEntry] = []
         var i = 0
         while i < fmLines.count {
@@ -143,16 +194,15 @@ public final class MarkdownRenderer {
             if let sepIdx = rawLine.firstIndex(of: separator) {
                 let key = rawLine[..<sepIdx].trimmingCharacters(in: .whitespaces)
                 var val = rawLine[rawLine.index(after: sepIdx)...].trimmingCharacters(in: .whitespaces)
-                val = stripQuotes(val)
+                val = stripQuotesIteratively(val)
 
-                // Collect YAML block list items (e.g. `tags:\n  - swift\n  - macos`)
                 if val.isEmpty && !isTOML {
                     var items: [String] = []
                     var j = i + 1
                     while j < fmLines.count {
                         let sub = fmLines[j].trimmingCharacters(in: .whitespaces)
                         if sub.hasPrefix("- ") {
-                            items.append(stripQuotes(String(sub.dropFirst(2)).trimmingCharacters(in: .whitespaces)))
+                            items.append(stripQuotesIteratively(String(sub.dropFirst(2)).trimmingCharacters(in: .whitespaces)))
                             j += 1
                         } else if sub.isEmpty {
                             j += 1
@@ -173,33 +223,38 @@ public final class MarkdownRenderer {
             i += 1
         }
 
-        // Only treat as frontmatter if at least one key/value entry was found
         guard !entries.isEmpty else {
-            return ([], text)
+            return ([], text.startIndex)
         }
 
-        let remaining = lines.dropFirst(closing + 1).joined(separator: "\n")
-        return (entries, remaining)
+        return (entries, lines[closing].1)
     }
 
-    private func stripQuotes(_ s: String) -> String {
-        if s.count >= 2 {
-            if (s.hasPrefix("\"") && s.hasSuffix("\"")) || (s.hasPrefix("'") && s.hasSuffix("'")) {
-                return String(s.dropFirst().dropLast())
-            }
-            if s.hasPrefix("[") && s.hasSuffix("]") {
-                let inner = String(s.dropFirst().dropLast())
-                return inner.split(separator: ",")
-                    .map { stripQuotes($0.trimmingCharacters(in: .whitespaces)) }
-                    .joined(separator: ", ")
-            }
+    /// Iterative quote/bracket stripper (never recurses on adversarial `[[[[...]]]]`).
+    private func stripQuotesIteratively(_ raw: String) -> String {
+        let s = raw
+        if s.count >= 2 && ((s.hasPrefix("\"") && s.hasSuffix("\"")) || (s.hasPrefix("'") && s.hasSuffix("'"))) {
+            return String(s.dropFirst().dropLast())
+        }
+        if s.count >= 2 && s.hasPrefix("[") && s.hasSuffix("]") {
+            let inner = String(s.dropFirst().dropLast())
+            return inner.split(separator: ",")
+                .map { item -> String in
+                    let t = item.trimmingCharacters(in: .whitespaces)
+                    if t.count >= 2 && ((t.hasPrefix("\"") && t.hasSuffix("\"")) || (t.hasPrefix("'") && t.hasSuffix("'"))) {
+                        return String(t.dropFirst().dropLast())
+                    }
+                    return t
+                }
+                .joined(separator: ", ")
         }
         return s
     }
 
-    private func extractDefinitions(from text: String) -> ([String], [String: (url: String, title: String?)], [(id: String, text: String)]) {
-        let lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
-        var outLines: [String] = []
+    private func extractDefinitions(from text: Substring) -> ([Substring], [String: (url: String, title: String?)], [(id: String, text: String)]) {
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+        var outLines: [Substring] = []
+        outLines.reserveCapacity(lines.count)
         var linkRefs: [String: (url: String, title: String?)] = [:]
         var footnotes: [(id: String, text: String)] = []
         var inFence = false
@@ -220,25 +275,23 @@ public final class MarkdownRenderer {
                 continue
             }
 
-            if !inFence {
-                // Footnote definition: `[^id]: text`
+            if !inFence && !line.hasPrefix("    ") && !line.hasPrefix("\t") {
                 if trimmed.hasPrefix("[^"),
                    let closeRange = trimmed.range(of: "]:") {
                     let id = String(trimmed[trimmed.index(trimmed.startIndex, offsetBy: 2)..<closeRange.lowerBound])
                     let body = String(trimmed[closeRange.upperBound...]).trimmingCharacters(in: .whitespaces)
-                    if !id.isEmpty && !id.contains(" ") {
+                    if !id.isEmpty && !id.contains(" ") && footnotes.count < 500 {
                         footnotes.append((id: id, text: body))
                         continue
                     }
                 }
 
-                // Link reference definition: `[label]: url "optional title"`
                 if trimmed.hasPrefix("["),
                    !trimmed.hasPrefix("[^"),
                    let closeRange = trimmed.range(of: "]: ") {
                     let label = String(trimmed[trimmed.index(after: trimmed.startIndex)..<closeRange.lowerBound]).lowercased()
                     let rest = String(trimmed[closeRange.upperBound...]).trimmingCharacters(in: .whitespaces)
-                    if !label.isEmpty && !label.contains("]") && !rest.isEmpty {
+                    if !label.isEmpty && !label.contains("]") && !rest.isEmpty && linkRefs.count < 2000 {
                         let (url, title) = splitURLAndTitle(rest)
                         if !url.isEmpty {
                             linkRefs[label] = (url: url, title: title)
@@ -273,37 +326,72 @@ public final class MarkdownRenderer {
 // MARK: - Block Parser
 
 private final class BlockParser {
-    let lines: [String]
+    let lines: [Substring]
     let linkRefs: [String: (url: String, title: String?)]
     let imageResolver: ImageResolver
     let inline: InlineParser
+    let maxOutputBytes: Int
+
+    private let maxBlockDepth = 16
+    private let maxTableColumns = 64
+    private let maxTableCells = 4_000
+    private let maxHighlightBlockBytes = 128 * 1024
+    private let maxHighlightTotalBytes = 512 * 1024
+
     var firstHeadingTitle: String?
+    var outputBudgetExhausted = false
+
+    private var emittedBytes = 0
+    private var highlightedBytes = 0
+    private var usedSlugs: [String: Int] = [:]
 
     init(
-        lines: [String],
+        lines: [Substring],
         linkRefs: [String: (url: String, title: String?)],
-        imageResolver: ImageResolver
+        imageResolver: ImageResolver,
+        maxOutputBytes: Int
     ) {
         self.lines = lines
         self.linkRefs = linkRefs
         self.imageResolver = imageResolver
         self.inline = InlineParser(linkRefs: linkRefs, imageResolver: imageResolver)
+        self.maxOutputBytes = maxOutputBytes
     }
 
     func parseDocument() -> String {
-        parseBlocks(lines)
+        parseBlocks(lines, depth: 0)
     }
 
-    private func parseBlocks(_ inputLines: [String]) -> String {
+    private func appendChecked(_ chunk: String, to target: inout String) -> Bool {
+        let bytes = chunk.utf8.count
+        if emittedBytes + bytes > maxOutputBytes {
+            outputBudgetExhausted = true
+            return false
+        }
+        emittedBytes += bytes
+        target += chunk
+        return true
+    }
+
+    private func parseBlocks(_ inputLines: [Substring], depth: Int) -> String {
+        if outputBudgetExhausted { return "" }
+
+        // Prevent stack overflow on deeply nested blockquotes / lists
+        if depth >= maxBlockDepth {
+            let literal = inputLines.joined(separator: "\n")
+            var out = ""
+            _ = appendChecked("<pre><code>\(escapeHTML(literal))</code></pre>\n", to: &out)
+            return out
+        }
+
         var html = ""
         var i = 0
         let count = inputLines.count
 
-        while i < count {
+        while i < count && !outputBudgetExhausted {
             let line = inputLines[i]
             let trimmed = line.trimmingCharacters(in: .whitespaces)
 
-            // Blank line
             if trimmed.isEmpty {
                 i += 1
                 continue
@@ -311,7 +399,7 @@ private final class BlockParser {
 
             // Fenced code block
             if let fence = detectFenceOpen(trimmed) {
-                var codeLines: [String] = []
+                var codeLines: [Substring] = []
                 i += 1
                 while i < count {
                     let closeTrimmed = inputLines[i].trimmingCharacters(in: .whitespaces)
@@ -324,9 +412,18 @@ private final class BlockParser {
                 }
                 let rawCode = codeLines.joined(separator: "\n")
                 let lang = fence.info.split(separator: " ").first.map(String.init) ?? ""
-                let highlighted = SyntaxHighlighter.highlight(code: rawCode, language: lang)
+                let highlighted: String
+                if rawCode.utf8.count <= maxHighlightBlockBytes &&
+                    highlightedBytes + rawCode.utf8.count <= maxHighlightTotalBytes {
+                    highlightedBytes += rawCode.utf8.count
+                    highlighted = SyntaxHighlighter.highlight(code: rawCode, language: lang)
+                } else {
+                    highlighted = escapeHTML(rawCode)
+                }
                 let langBadge = lang.isEmpty ? "" : "<div class=\"mp-code-lang\">\(escapeHTML(lang))</div>"
-                html += "<div class=\"mp-code-block\">\(langBadge)<pre><code>\(highlighted)</code></pre></div>\n"
+                if !appendChecked("<div class=\"mp-code-block\">\(langBadge)<pre><code>\(highlighted)</code></pre></div>\n", to: &html) {
+                    break
+                }
                 continue
             }
 
@@ -335,77 +432,87 @@ private final class BlockParser {
                 if firstHeadingTitle == nil && heading.level <= 2 {
                     firstHeadingTitle = heading.text
                 }
-                let slug = slugify(heading.text)
-                html += "<h\(heading.level) id=\"\(escapeAttr(slug))\">\(inline.parse(heading.text))</h\(heading.level)>\n"
+                let slug = uniqueSlug(for: heading.text)
+                if !appendChecked("<h\(heading.level) id=\"\(escapeAttr(slug))\">\(inline.parse(heading.text))</h\(heading.level)>\n", to: &html) {
+                    break
+                }
                 i += 1
                 continue
             }
 
             // Horizontal Rule
             if isHorizontalRule(trimmed) {
-                html += "<hr>\n"
+                if !appendChecked("<hr>\n", to: &html) { break }
                 i += 1
                 continue
             }
 
             // Blockquote / GitHub Alert / Obsidian Callout
             if trimmed.hasPrefix(">") {
-                var quoteLines: [String] = []
+                var quoteLines: [Substring] = []
                 while i < count {
                     let qTrim = inputLines[i].trimmingCharacters(in: .whitespaces)
                     if qTrim.hasPrefix(">") {
-                        var stripped = String(qTrim.dropFirst())
-                        if stripped.hasPrefix(" ") { stripped = String(stripped.dropFirst()) }
+                        var stripped = qTrim.dropFirst()
+                        if stripped.hasPrefix(" ") { stripped = stripped.dropFirst() }
                         quoteLines.append(stripped)
                         i += 1
                     } else if !qTrim.isEmpty && !isBlockStarter(qTrim) && !quoteLines.isEmpty && !quoteLines.last!.isEmpty {
-                        // Lazy continuation line
                         quoteLines.append(inputLines[i])
                         i += 1
                     } else {
                         break
                     }
                 }
-                html += renderBlockquoteOrCallout(quoteLines)
+                let blockHTML = renderBlockquoteOrCallout(quoteLines, depth: depth + 1)
+                html += blockHTML
                 continue
             }
 
-            // GFM Table
+            // GFM Table — require matching header & delimiter column widths and cap columns/cells
             if i + 1 < count,
                line.contains("|"),
-               let alignments = parseTableDelimiterRow(inputLines[i + 1]) {
+               let alignments = parseTableDelimiterRow(inputLines[i + 1]),
+               alignments.count <= maxTableColumns {
                 let headerCells = splitTableRow(line)
-                if headerCells.count == alignments.count || !headerCells.isEmpty {
+                if headerCells.count == alignments.count && !headerCells.isEmpty {
                     var bodyRows: [[String]] = []
                     i += 2
+                    let maxRowsForCap = max(1, maxTableCells / max(1, alignments.count))
+                    var tableTruncated = false
                     while i < count {
                         let rowTrim = inputLines[i].trimmingCharacters(in: .whitespaces)
                         if rowTrim.isEmpty || !rowTrim.contains("|") { break }
-                        bodyRows.append(splitTableRow(inputLines[i]))
+                        if bodyRows.count < maxRowsForCap {
+                            bodyRows.append(splitTableRow(inputLines[i]))
+                        } else {
+                            tableTruncated = true
+                        }
                         i += 1
                     }
-                    html += renderTable(headers: headerCells, alignments: alignments, rows: bodyRows)
+                    let tableHTML = renderTable(headers: headerCells, alignments: alignments, rows: bodyRows, truncated: tableTruncated)
+                    if !appendChecked(tableHTML, to: &html) { break }
                     continue
                 }
             }
 
             // Lists (unordered & ordered)
             if parseListItem(line) != nil {
-                let (listHTML, nextIndex) = parseList(inputLines, startIndex: i)
+                let (listHTML, nextIndex) = parseList(inputLines, startIndex: i, depth: depth)
                 html += listHTML
                 i = nextIndex
                 continue
             }
 
-            // Safe standalone HTML `<details>` / `</details>` / `<summary>` / `<img>`
+            // Safe standalone HTML `<details>` / `<summary>` / `<img>`
             if let standaloneHTML = tryRenderStandaloneHTML(trimmed) {
-                html += standaloneHTML + "\n"
+                if !appendChecked(standaloneHTML + "\n", to: &html) { break }
                 i += 1
                 continue
             }
 
             // Paragraph (also checks Setext heading underline on next line)
-            var paraLines: [String] = [line]
+            var paraLines: [Substring] = [line]
             i += 1
             var setextLevel: Int?
             while i < count {
@@ -433,30 +540,37 @@ private final class BlockParser {
             if let level = setextLevel {
                 let text = paraLines[0].trimmingCharacters(in: .whitespaces)
                 if firstHeadingTitle == nil { firstHeadingTitle = text }
-                let slug = slugify(text)
-                html += "<h\(level) id=\"\(escapeAttr(slug))\">\(inline.parse(text))</h\(level)>\n"
+                let slug = uniqueSlug(for: text)
+                if !appendChecked("<h\(level) id=\"\(escapeAttr(slug))\">\(inline.parse(text))</h\(level)>\n", to: &html) {
+                    break
+                }
             } else {
                 let joined = joinParagraphLines(paraLines)
-                html += "<p>\(inline.parse(joined))</p>\n"
+                if !appendChecked("<p>\(inline.parse(joined))</p>\n", to: &html) {
+                    break
+                }
             }
         }
 
         return html
     }
 
-    private func renderBlockquoteOrCallout(_ quoteLines: [String]) -> String {
-        if let first = quoteLines.first, let callout = parseCalloutHeader(first) {
+    private func renderBlockquoteOrCallout(_ quoteLines: [Substring], depth: Int) -> String {
+        if let first = quoteLines.first, let callout = parseCalloutHeader(String(first)) {
             let bodyLines = Array(quoteLines.dropFirst())
-            let innerHTML = parseBlocks(bodyLines)
+            let innerHTML = parseBlocks(bodyLines, depth: depth)
             let displayTitle = callout.customTitle ?? callout.defaultTitle
-            return """
+            let wrapper = """
             <div class="mp-callout mp-callout-\(callout.kind)">
               <div class="mp-callout-title"><span class="mp-callout-icon">\(callout.icon)</span><span>\(inline.parse(displayTitle))</span></div>
               <div class="mp-callout-body">\(innerHTML)</div>
             </div>\n
             """
+            emittedBytes += 120
+            return wrapper
         }
-        let innerHTML = parseBlocks(quoteLines)
+        let innerHTML = parseBlocks(quoteLines, depth: depth)
+        emittedBytes += 26
         return "<blockquote>\(innerHTML)</blockquote>\n"
     }
 
@@ -474,8 +588,8 @@ private final class BlockParser {
             return nil
         }
         let rawType = String(trimmed[trimmed.index(trimmed.startIndex, offsetBy: 2)..<closeIdx]).lowercased()
+        guard !rawType.isEmpty else { return nil }
         var after = String(trimmed[trimmed.index(after: closeIdx)...])
-        // Support Obsidian fold markers `[!note]+` or `[!note]-`
         if after.hasPrefix("+") || after.hasPrefix("-") {
             after = String(after.dropFirst())
         }
@@ -500,38 +614,38 @@ private final class BlockParser {
         let indent: Int
         let ordered: Bool
         let startNumber: Int
-        let content: String
+        let content: Substring
         let taskChecked: Bool?
     }
 
-    private func parseListItem(_ line: String) -> ListItemMatch? {
+    private func parseListItem(_ line: Substring) -> ListItemMatch? {
         let indent = leadingSpaceCount(line)
-        let trimmed = String(line.drop(while: { $0 == " " || $0 == "\t" }))
+        let trimmed = line.drop(while: { $0 == " " || $0 == "\t" })
         guard !trimmed.isEmpty else { return nil }
 
-        // Unordered: `- `, `* `, `+ `
         if let first = trimmed.first, (first == "-" || first == "*" || first == "+") {
             let rest = trimmed.dropFirst()
             if rest.first == " " || rest.first == "\t" {
-                let rawContent = String(rest.dropFirst())
+                let rawContent = rest.dropFirst()
                 let (taskChecked, content) = extractTaskPrefix(rawContent)
                 return ListItemMatch(indent: indent, ordered: false, startNumber: 1, content: content, taskChecked: taskChecked)
             }
         }
 
-        // Ordered: `1. ` or `1) `
         var idx = trimmed.startIndex
-        while idx < trimmed.endIndex && trimmed[idx].isNumber {
+        var digits = 0
+        while idx < trimmed.endIndex && trimmed[idx].isNumber && digits < 9 {
             idx = trimmed.index(after: idx)
+            digits += 1
         }
-        if idx > trimmed.startIndex && idx < trimmed.endIndex {
+        if digits > 0 && idx < trimmed.endIndex {
             let delim = trimmed[idx]
             let afterDelim = trimmed.index(after: idx)
             if (delim == "." || delim == ")"),
                afterDelim < trimmed.endIndex,
                (trimmed[afterDelim] == " " || trimmed[afterDelim] == "\t") {
                 let num = Int(trimmed[..<idx]) ?? 1
-                let rawContent = String(trimmed[trimmed.index(after: afterDelim)...])
+                let rawContent = trimmed[trimmed.index(after: afterDelim)...]
                 let (taskChecked, content) = extractTaskPrefix(rawContent)
                 return ListItemMatch(indent: indent, ordered: true, startNumber: num, content: content, taskChecked: taskChecked)
             }
@@ -540,17 +654,17 @@ private final class BlockParser {
         return nil
     }
 
-    private func extractTaskPrefix(_ content: String) -> (Bool?, String) {
+    private func extractTaskPrefix(_ content: Substring) -> (Bool?, Substring) {
         if content.hasPrefix("[ ] ") {
-            return (false, String(content.dropFirst(4)))
+            return (false, content.dropFirst(4))
         }
         if content.hasPrefix("[x] ") || content.hasPrefix("[X] ") {
-            return (true, String(content.dropFirst(4)))
+            return (true, content.dropFirst(4))
         }
         return (nil, content)
     }
 
-    private func parseList(_ inputLines: [String], startIndex: Int) -> (String, Int) {
+    private func parseList(_ inputLines: [Substring], startIndex: Int, depth: Int) -> (String, Int) {
         guard let firstItem = parseListItem(inputLines[startIndex]) else {
             return ("", startIndex)
         }
@@ -562,7 +676,7 @@ private final class BlockParser {
 
         struct CollectedItem {
             let taskChecked: Bool?
-            var lines: [String]
+            var lines: [Substring]
         }
 
         var items: [CollectedItem] = []
@@ -574,24 +688,26 @@ private final class BlockParser {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
 
             if trimmed.isEmpty {
-                // Check if list continues after blank line
+                // Consume entire blank run in O(k) once (eliminates quadratic rescanning!)
                 var lookahead = i + 1
                 while lookahead < count && inputLines[lookahead].trimmingCharacters(in: .whitespaces).isEmpty {
                     lookahead += 1
                 }
                 if lookahead < count {
-                    if let nextItem = parseListItem(inputLines[lookahead]),
+                    let nextLine = inputLines[lookahead]
+                    if let nextItem = parseListItem(nextLine),
                        nextItem.indent >= baseIndent && (nextItem.indent > baseIndent || nextItem.ordered == isOrdered) {
                         items[items.count - 1].lines.append("")
-                        i += 1
+                        i = lookahead
                         continue
                     }
-                    if leadingSpaceCount(inputLines[lookahead]) > baseIndent {
+                    if leadingSpaceCount(nextLine) > baseIndent {
                         items[items.count - 1].lines.append("")
-                        i += 1
+                        i = lookahead
                         continue
                     }
                 }
+                i = lookahead
                 break
             }
 
@@ -610,36 +726,36 @@ private final class BlockParser {
                 continue
             }
 
-            // Another list type at same or lower indent, or a non-list block
             if parseListItem(line) != nil || isBlockStarter(trimmed) {
                 break
             }
 
-            // Lazy paragraph continuation inside current list item
-            items[items.count - 1].lines.append(trimmed)
+            items[items.count - 1].lines.append(Substring(trimmed))
             i += 1
         }
 
         let listClass = hasTasks ? " class=\"mp-task-list\"" : ""
         var html = "<\(tag)\(listClass)\(startAttr)>\n"
         for item in items {
-            let renderedContent = renderListItemContent(item.lines)
+            if outputBudgetExhausted { break }
+            let renderedContent = renderListItemContent(item.lines, depth: depth + 1)
+            let rowHTML: String
             if let checked = item.taskChecked {
                 let checkClass = checked ? "mp-task-item mp-task-done" : "mp-task-item"
                 let box = checked
                     ? "<span class=\"mp-checkbox mp-checked\" aria-hidden=\"true\">✓</span>"
                     : "<span class=\"mp-checkbox\" aria-hidden=\"true\"></span>"
-                html += "<li class=\"\(checkClass)\">\(box)<span class=\"mp-task-text\">\(renderedContent)</span></li>\n"
+                rowHTML = "<li class=\"\(checkClass)\">\(box)<span class=\"mp-task-text\">\(renderedContent)</span></li>\n"
             } else {
-                html += "<li>\(renderedContent)</li>\n"
+                rowHTML = "<li>\(renderedContent)</li>\n"
             }
+            if !appendChecked(rowHTML, to: &html) { break }
         }
         html += "</\(tag)>\n"
         return (html, i)
     }
 
-    private func renderListItemContent(_ itemLines: [String]) -> String {
-        // Fast path for simple single-line or tight plain-text item without sub-blocks
+    private func renderListItemContent(_ itemLines: [Substring], depth: Int) -> String {
         let hasSubBlock = itemLines.dropFirst().contains { line in
             let t = line.trimmingCharacters(in: .whitespaces)
             return t.isEmpty || parseListItem(line) != nil || isBlockStarter(t)
@@ -648,8 +764,7 @@ private final class BlockParser {
             return inline.parse(joinParagraphLines(itemLines))
         }
 
-        // First paragraph inline + nested blocks below
-        var firstPara: [String] = []
+        var firstPara: [Substring] = []
         var restStart = 0
         for (idx, line) in itemLines.enumerated() {
             let t = line.trimmingCharacters(in: .whitespaces)
@@ -662,27 +777,31 @@ private final class BlockParser {
         }
 
         var result = inline.parse(joinParagraphLines(firstPara))
-        if restStart < itemLines.count {
+        if restStart < itemLines.count && !outputBudgetExhausted {
             let subLines = Array(itemLines[restStart...])
-            result += "\n" + parseBlocks(subLines)
+            result += "\n" + parseBlocks(subLines, depth: depth)
         }
         return result
     }
 
-    private func renderTable(headers: [String], alignments: [String], rows: [[String]]) -> String {
-        let colCount = max(headers.count, alignments.count)
+    private func renderTable(headers: [String], alignments: [String], rows: [[String]], truncated: Bool) -> String {
+        let colCount = alignments.count
         var html = "<div class=\"mp-table-wrap\"><table>\n<thead><tr>"
         for col in 0..<colCount {
-            let align = col < alignments.count ? alignments[col] : ""
+            let align = alignments[col]
             let alignAttr = align.isEmpty ? "" : " style=\"text-align: \(align);\""
             let text = col < headers.count ? headers[col] : ""
             html += "<th\(alignAttr)>\(inline.parse(text))</th>"
         }
         html += "</tr></thead>\n<tbody>\n"
         for row in rows {
+            if emittedBytes + html.utf8.count > maxOutputBytes {
+                outputBudgetExhausted = true
+                break
+            }
             html += "<tr>"
             for col in 0..<colCount {
-                let align = col < alignments.count ? alignments[col] : ""
+                let align = alignments[col]
                 let alignAttr = align.isEmpty ? "" : " style=\"text-align: \(align);\""
                 let text = col < row.count ? row[col] : ""
                 html += "<td\(alignAttr)>\(inline.parse(text))</td>"
@@ -690,6 +809,9 @@ private final class BlockParser {
             html += "</tr>\n"
         }
         html += "</tbody></table></div>\n"
+        if truncated {
+            html += "<p class=\"mp-table-note\">Table truncated at \(maxTableCells.formatted()) cells for instant Quick Look performance.</p>\n"
+        }
         return html
     }
 
@@ -726,18 +848,30 @@ private final class BlockParser {
         guard level >= 1 && level <= 6 else { return nil }
         let rest = trimmed.dropFirst(level)
         guard rest.isEmpty || rest.first == " " || rest.first == "\t" else { return nil }
-        var text = rest.trimmingCharacters(in: .whitespaces)
-        // Strip optional closing `#`s
-        while text.hasSuffix("#") {
-            let without = text.dropLast()
-            if without.isEmpty || without.last == " " || without.last == "#" {
-                text = String(without)
-            } else {
-                break
+
+        // O(n) index-based trailing `#` strip (no repeated String copies)
+        var slice = rest.drop(while: { $0 == " " || $0 == "\t" })
+        while slice.last == " " || slice.last == "\t" {
+            slice = slice.dropLast()
+        }
+        if slice.last == "#" {
+            var end = slice.endIndex
+            while end > slice.startIndex {
+                let prev = slice.index(before: end)
+                if slice[prev] == "#" {
+                    end = prev
+                } else {
+                    break
+                }
+            }
+            if end == slice.startIndex || slice[slice.index(before: end)] == " " || slice[slice.index(before: end)] == "\t" {
+                slice = slice[..<end]
+                while slice.last == " " || slice.last == "\t" {
+                    slice = slice.dropLast()
+                }
             }
         }
-        text = text.trimmingCharacters(in: .whitespaces)
-        return (level, text)
+        return (level, String(slice))
     }
 
     private func detectSetextUnderline(_ trimmed: String) -> Int? {
@@ -748,18 +882,28 @@ private final class BlockParser {
     }
 
     private func isHorizontalRule(_ trimmed: String) -> Bool {
-        let stripped = trimmed.filter { $0 != " " && $0 != "\t" }
-        guard stripped.count >= 3 else { return false }
-        guard let first = stripped.first, first == "-" || first == "*" || first == "_" else { return false }
-        return stripped.allSatisfy { $0 == first }
+        var marker: Character?
+        var count = 0
+        for ch in trimmed {
+            if ch == " " || ch == "\t" { continue }
+            if ch == "-" || ch == "*" || ch == "_" {
+                if let m = marker, m != ch { return false }
+                marker = ch
+                count += 1
+            } else {
+                return false
+            }
+        }
+        return count >= 3
     }
 
-    private func parseTableDelimiterRow(_ line: String) -> [String]? {
+    private func parseTableDelimiterRow(_ line: Substring) -> [String]? {
         let trimmed = line.trimmingCharacters(in: .whitespaces)
         guard trimmed.contains("|") && trimmed.contains("-") else { return nil }
-        let cells = splitTableRow(trimmed)
-        guard !cells.isEmpty else { return nil }
+        let cells = splitTableRow(Substring(trimmed))
+        guard !cells.isEmpty && cells.count <= maxTableColumns else { return nil }
         var alignments: [String] = []
+        alignments.reserveCapacity(cells.count)
         for cell in cells {
             let c = cell.trimmingCharacters(in: .whitespaces)
             guard !c.isEmpty else { return nil }
@@ -780,7 +924,7 @@ private final class BlockParser {
         return alignments
     }
 
-    private func splitTableRow(_ line: String) -> [String] {
+    private func splitTableRow(_ line: Substring) -> [String] {
         var s = line.trimmingCharacters(in: .whitespaces)
         if s.hasPrefix("|") { s = String(s.dropFirst()) }
         if s.hasSuffix("|") && !s.hasSuffix("\\|") { s = String(s.dropLast()) }
@@ -812,7 +956,7 @@ private final class BlockParser {
         return cells
     }
 
-    private func joinParagraphLines(_ lines: [String]) -> String {
+    private func joinParagraphLines(_ lines: [Substring]) -> String {
         var result = ""
         for (idx, line) in lines.enumerated() {
             if idx == 0 {
@@ -830,7 +974,7 @@ private final class BlockParser {
         return result
     }
 
-    private func leadingSpaceCount(_ line: String) -> Int {
+    private func leadingSpaceCount(_ line: Substring) -> Int {
         var count = 0
         for ch in line {
             if ch == " " { count += 1 }
@@ -840,7 +984,7 @@ private final class BlockParser {
         return count
     }
 
-    private func stripLeadingSpaces(_ line: String, upTo maxSpaces: Int) -> String {
+    private func stripLeadingSpaces(_ line: Substring, upTo maxSpaces: Int) -> Substring {
         var removed = 0
         var idx = line.startIndex
         while idx < line.endIndex && removed < maxSpaces {
@@ -854,24 +998,28 @@ private final class BlockParser {
                 break
             }
         }
-        return String(line[idx...])
+        return line[idx...]
     }
 
-    private func slugify(_ text: String) -> String {
+    private func uniqueSlug(for text: String) -> String {
         let lower = text.lowercased()
-        var out = ""
+        var base = ""
         var prevDash = false
         for ch in lower {
             if ch.isLetter || ch.isNumber {
-                out.append(ch)
+                base.append(ch)
                 prevDash = false
-            } else if (ch == " " || ch == "-" || ch == "_") && !prevDash && !out.isEmpty {
-                out.append("-")
+            } else if (ch == " " || ch == "-" || ch == "_") && !prevDash && !base.isEmpty {
+                base.append("-")
                 prevDash = true
             }
         }
-        if out.hasSuffix("-") { out.removeLast() }
-        return out.isEmpty ? "section" : out
+        if base.hasSuffix("-") { base.removeLast() }
+        if base.isEmpty { base = "section" }
+
+        let seen = usedSlugs[base, default: 0]
+        usedSlugs[base] = seen + 1
+        return seen == 0 ? base : "\(base)-\(seen + 1)"
     }
 }
 
@@ -880,49 +1028,64 @@ private final class BlockParser {
 private final class InlineParser {
     let linkRefs: [String: (url: String, title: String?)]
     let imageResolver: ImageResolver
+    private let maxInlineDepth = 12
 
     init(linkRefs: [String: (url: String, title: String?)], imageResolver: ImageResolver) {
         self.linkRefs = linkRefs
         self.imageResolver = imageResolver
     }
 
-    func parse(_ text: String) -> String {
+    func parse(_ text: String, depth: Int = 0) -> String {
+        if depth >= maxInlineDepth {
+            return escapeHTML(text)
+        }
+
         let chars = Array(text)
         var i = 0
         var out = ""
         out.reserveCapacity(text.count + 32)
 
+        // Linear-time guard: once an opener fails to find a closer in this buffer,
+        // skip rescanning for that same opener for the remainder of the buffer (eliminates O(n^2)).
+        var exhaustedDelims: Set<String> = []
+        var exhaustedTickCounts: Set<Int> = []
+        var bracketExhausted = false
+        var doubleBracketExhausted = false
+        var angleExhausted = false
+
         while i < chars.count {
             let c = chars[i]
 
-            // Hard break placeholder
             if c == "\n" && matches(chars, at: i, "\n<MP_BR>\n") {
                 out += "<br>\n"
                 i += 9
                 continue
             }
 
-            // Backslash escape
             if c == "\\" && i + 1 < chars.count && isEscapable(chars[i + 1]) {
                 out += escapeHTML(String(chars[i + 1]))
                 i += 2
                 continue
             }
 
-            // Inline code span (supports multi-backtick spans)
+            // Inline code span
             if c == "`" {
                 var tickCount = 0
                 while i + tickCount < chars.count && chars[i + tickCount] == "`" {
                     tickCount += 1
                 }
-                if let closeStart = findClosingTicks(chars, from: i + tickCount, count: tickCount) {
-                    var code = String(chars[(i + tickCount)..<closeStart])
-                    if code.count >= 2 && code.first == " " && code.last == " " && !code.allSatisfy({ $0 == " " }) {
-                        code = String(code.dropFirst().dropLast())
+                if !exhaustedTickCounts.contains(tickCount) {
+                    if let closeStart = findClosingTicks(chars, from: i + tickCount, count: tickCount) {
+                        var code = String(chars[(i + tickCount)..<closeStart])
+                        if code.count >= 2 && code.first == " " && code.last == " " && !code.allSatisfy({ $0 == " " }) {
+                            code = String(code.dropFirst().dropLast())
+                        }
+                        out += "<code>\(escapeHTML(code))</code>"
+                        i = closeStart + tickCount
+                        continue
+                    } else {
+                        exhaustedTickCounts.insert(tickCount)
                     }
-                    out += "<code>\(escapeHTML(code))</code>"
-                    i = closeStart + tickCount
-                    continue
                 }
                 out += String(repeating: "`", count: tickCount)
                 i += tickCount
@@ -930,26 +1093,34 @@ private final class InlineParser {
             }
 
             // Obsidian embedded image: `![[image.png]]` or `![[image.png|400]]`
-            if c == "!" && matches(chars, at: i, "![[") {
+            if c == "!" && !doubleBracketExhausted && matches(chars, at: i, "![[") {
                 if let closeIdx = findSequence(chars, from: i + 3, target: "]]") {
                     let inner = String(chars[(i + 3)..<closeIdx])
-                    let parts = inner.split(separator: "|", maxSplits: 1).map(String.init)
-                    let target = parts[0].trimmingCharacters(in: .whitespaces)
-                    let second = parts.count > 1 ? parts[1].trimmingCharacters(in: .whitespaces) : nil
-                    let widthHint = second.flatMap { Int($0) != nil ? $0 : nil }
-                    let alt = (widthHint == nil ? second : nil) ?? URL(fileURLWithPath: target).deletingPathExtension().lastPathComponent
-                    out += imageResolver.renderImageHTML(src: target, alt: alt, widthHint: widthHint)
+                    let parts = inner.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+                    let target = (parts.first ?? "").trimmingCharacters(in: .whitespaces)
+                    if !target.isEmpty {
+                        let secondRaw = parts.count > 1 ? parts[1].trimmingCharacters(in: .whitespaces) : ""
+                        let second = secondRaw.isEmpty ? nil : secondRaw
+                        let widthHint = second.flatMap { Int($0) != nil ? $0 : nil }
+                        let alt = (widthHint == nil ? second : nil) ?? URL(fileURLWithPath: target).deletingPathExtension().lastPathComponent
+                        out += imageResolver.renderImageHTML(src: target, alt: alt, widthHint: widthHint)
+                        i = closeIdx + 2
+                        continue
+                    }
+                    // Empty target like `![[]]` or `![[|300]]` -> emit literally
+                    out += escapeHTML(String(chars[i..<(closeIdx + 2)]))
                     i = closeIdx + 2
                     continue
+                } else {
+                    doubleBracketExhausted = true
                 }
             }
 
             // Standard image: `![alt](src "title")`
-            if c == "!" && i + 1 < chars.count && chars[i + 1] == "[" {
-                if let parsed = parseBracketLink(chars, from: i + 1) {
-                    let altText = parsed.label
+            if c == "!" && !bracketExhausted && i + 1 < chars.count && chars[i + 1] == "[" {
+                if let parsed = parseBracketLink(chars, from: i + 1, bracketExhausted: &bracketExhausted) {
                     if let (src, title) = parsed.resolvedTarget(using: linkRefs) {
-                        out += imageResolver.renderImageHTML(src: src, alt: altText, title: title)
+                        out += imageResolver.renderImageHTML(src: src, alt: parsed.label, title: title)
                         i = parsed.nextIndex
                         continue
                     }
@@ -957,19 +1128,29 @@ private final class InlineParser {
             }
 
             // Obsidian wikilink: `[[Target]]` or `[[Target|Alias]]`
-            if c == "[" && matches(chars, at: i, "[[") {
+            if c == "[" && !doubleBracketExhausted && matches(chars, at: i, "[[") {
                 if let closeIdx = findSequence(chars, from: i + 2, target: "]]") {
                     let inner = String(chars[(i + 2)..<closeIdx])
-                    let parts = inner.split(separator: "|", maxSplits: 1).map(String.init)
-                    let display = parts.count > 1 ? parts[1] : parts[0]
-                    out += "<span class=\"mp-wikilink\">\(escapeHTML(display))</span>"
+                    let parts = inner.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+                    let target = (parts.first ?? "").trimmingCharacters(in: .whitespaces)
+                    let alias = parts.count > 1 ? parts[1].trimmingCharacters(in: .whitespaces) : ""
+                    if !target.isEmpty {
+                        let display = alias.isEmpty ? target : alias
+                        out += "<span class=\"mp-wikilink\">\(escapeHTML(display))</span>"
+                        i = closeIdx + 2
+                        continue
+                    }
+                    // Empty `[[]]` or `[[|alias]]` -> emit literally
+                    out += escapeHTML(String(chars[i..<(closeIdx + 2)]))
                     i = closeIdx + 2
                     continue
+                } else {
+                    doubleBracketExhausted = true
                 }
             }
 
             // Footnote reference: `[^id]`
-            if c == "[" && i + 1 < chars.count && chars[i + 1] == "^" {
+            if c == "[" && !bracketExhausted && i + 1 < chars.count && chars[i + 1] == "^" {
                 if let closeIdx = findChar(chars, from: i + 2, target: "]") {
                     let id = String(chars[(i + 2)..<closeIdx])
                     if !id.isEmpty && !id.contains(" ") {
@@ -978,23 +1159,25 @@ private final class InlineParser {
                         i = closeIdx + 1
                         continue
                     }
+                } else {
+                    bracketExhausted = true
                 }
             }
 
             // Standard link: `[label](url "title")` or `[label][ref]`
-            if c == "[" {
-                if let parsed = parseBracketLink(chars, from: i),
+            if c == "[" && !bracketExhausted {
+                if let parsed = parseBracketLink(chars, from: i, bracketExhausted: &bracketExhausted),
                    let (rawURL, title) = parsed.resolvedTarget(using: linkRefs),
-                   isSafeURL(rawURL) {
+                   isAllowedLinkURL(rawURL) {
                     let titleAttr = title.map { " title=\"\(escapeAttr($0))\"" } ?? ""
-                    out += "<a href=\"\(escapeAttr(rawURL))\"\(titleAttr)>\(parse(parsed.label))</a>"
+                    out += "<a href=\"\(escapeAttr(rawURL))\"\(titleAttr)>\(parse(parsed.label, depth: depth + 1))</a>"
                     i = parsed.nextIndex
                     continue
                 }
             }
 
-            // Autolink `<https://...>` or safe inline HTML tags (`<br>`, `<kbd>`, `<img>`, `<sub>`, `<sup>`, `<mark>`)
-            if c == "<" {
+            // Autolink `<https://...>` or safe inline HTML tags
+            if c == "<" && !angleExhausted {
                 if let closeIdx = findChar(chars, from: i + 1, target: ">") {
                     let rawTag = String(chars[i...closeIdx])
                     let inner = String(chars[(i + 1)..<closeIdx])
@@ -1024,10 +1207,12 @@ private final class InlineParser {
                         i = closeIdx + 1
                         continue
                     }
+                } else {
+                    angleExhausted = true
                 }
             }
 
-            // Bare URL autolink (`https://...` or `http://...`)
+            // Bare URL autolink
             if c == "h" && (matches(chars, at: i, "https://") || matches(chars, at: i, "http://")) {
                 let prevOK = i == 0 || chars[i - 1].isWhitespace || chars[i - 1] == "(" || chars[i - 1] == "["
                 if prevOK {
@@ -1045,61 +1230,77 @@ private final class InlineParser {
                 }
             }
 
-            // Bold + Italic `***...***`
+            // Bold + Italic `***...***` or `___...___`
             if (c == "*" || c == "_") && i + 2 < chars.count && chars[i + 1] == c && chars[i + 2] == c {
                 let delim = String(repeating: String(c), count: 3)
-                if let closeIdx = findClosingDelimiter(chars, from: i + 3, delim: delim) {
-                    let inner = String(chars[(i + 3)..<closeIdx])
-                    out += "<strong><em>\(parse(inner))</em></strong>"
-                    i = closeIdx + 3
-                    continue
+                if !exhaustedDelims.contains(delim) {
+                    if let closeIdx = findClosingDelimiter(chars, from: i + 3, delim: delim) {
+                        let inner = String(chars[(i + 3)..<closeIdx])
+                        out += "<strong><em>\(parse(inner, depth: depth + 1))</em></strong>"
+                        i = closeIdx + 3
+                        continue
+                    } else {
+                        exhaustedDelims.insert(delim)
+                    }
                 }
             }
 
             // Bold `**...**` or `__...__`
             if (c == "*" || c == "_") && i + 1 < chars.count && chars[i + 1] == c {
                 let delim = String(repeating: String(c), count: 2)
-                if c == "_" && i > 0 && chars[i - 1].isLetter {
-                    // Don't split snake_case identifiers
-                } else if let closeIdx = findClosingDelimiter(chars, from: i + 2, delim: delim) {
-                    let inner = String(chars[(i + 2)..<closeIdx])
-                    out += "<strong>\(parse(inner))</strong>"
-                    i = closeIdx + 2
-                    continue
+                if !exhaustedDelims.contains(delim) {
+                    if c == "_" && i > 0 && chars[i - 1].isLetter {
+                        // Don't split snake_case
+                    } else if let closeIdx = findClosingDelimiter(chars, from: i + 2, delim: delim) {
+                        let inner = String(chars[(i + 2)..<closeIdx])
+                        out += "<strong>\(parse(inner, depth: depth + 1))</strong>"
+                        i = closeIdx + 2
+                        continue
+                    } else {
+                        exhaustedDelims.insert(delim)
+                    }
                 }
             }
 
             // Strikethrough `~~...~~`
-            if c == "~" && i + 1 < chars.count && chars[i + 1] == "~" {
+            if c == "~" && i + 1 < chars.count && chars[i + 1] == "~" && !exhaustedDelims.contains("~~") {
                 if let closeIdx = findClosingDelimiter(chars, from: i + 2, delim: "~~") {
                     let inner = String(chars[(i + 2)..<closeIdx])
-                    out += "<del>\(parse(inner))</del>"
+                    out += "<del>\(parse(inner, depth: depth + 1))</del>"
                     i = closeIdx + 2
                     continue
+                } else {
+                    exhaustedDelims.insert("~~")
                 }
             }
 
             // Obsidian highlight `==...==`
-            if c == "=" && i + 1 < chars.count && chars[i + 1] == "=" {
+            if c == "=" && i + 1 < chars.count && chars[i + 1] == "=" && !exhaustedDelims.contains("==") {
                 if let closeIdx = findClosingDelimiter(chars, from: i + 2, delim: "==") {
                     let inner = String(chars[(i + 2)..<closeIdx])
-                    out += "<mark>\(parse(inner))</mark>"
+                    out += "<mark>\(parse(inner, depth: depth + 1))</mark>"
                     i = closeIdx + 2
                     continue
+                } else {
+                    exhaustedDelims.insert("==")
                 }
             }
 
             // Italic `*...*` or `_..._`
             if c == "*" || c == "_" {
-                let intrawordUnderscore = (c == "_") && i > 0 && (chars[i - 1].isLetter || chars[i - 1].isNumber)
-                if !intrawordUnderscore,
-                   i + 1 < chars.count,
-                   !chars[i + 1].isWhitespace,
-                   let closeIdx = findSingleItalicClose(chars, from: i + 1, marker: c) {
-                    let inner = String(chars[(i + 1)..<closeIdx])
-                    out += "<em>\(parse(inner))</em>"
-                    i = closeIdx + 1
-                    continue
+                let key = String(c)
+                if !exhaustedDelims.contains(key) {
+                    let intrawordUnderscore = (c == "_") && i > 0 && (chars[i - 1].isLetter || chars[i - 1].isNumber)
+                    if !intrawordUnderscore && i + 1 < chars.count && !chars[i + 1].isWhitespace {
+                        if let closeIdx = findSingleItalicClose(chars, from: i + 1, marker: c) {
+                            let inner = String(chars[(i + 1)..<closeIdx])
+                            out += "<em>\(parse(inner, depth: depth + 1))</em>"
+                            i = closeIdx + 1
+                            continue
+                        } else {
+                            exhaustedDelims.insert(key)
+                        }
+                    }
                 }
             }
 
@@ -1149,7 +1350,7 @@ private final class InlineParser {
         }
     }
 
-    private func parseBracketLink(_ chars: [Character], from openBracket: Int) -> BracketLink? {
+    private func parseBracketLink(_ chars: [Character], from openBracket: Int, bracketExhausted: inout Bool) -> BracketLink? {
         var depth = 0
         var i = openBracket
         while i < chars.count {
@@ -1164,11 +1365,13 @@ private final class InlineParser {
             }
             i += 1
         }
-        guard i < chars.count && chars[i] == "]" else { return nil }
+        guard i < chars.count && chars[i] == "]" else {
+            bracketExhausted = true
+            return nil
+        }
         let label = String(chars[(openBracket + 1)..<i])
         let afterClose = i + 1
 
-        // Inline link `[label](url "title")`
         if afterClose < chars.count && chars[afterClose] == "(" {
             var pDepth = 0
             var j = afterClose
@@ -1190,7 +1393,6 @@ private final class InlineParser {
             }
         }
 
-        // Reference link `[label][ref]`
         if afterClose < chars.count && chars[afterClose] == "[" {
             if let refEnd = findChar(chars, from: afterClose + 1, target: "]") {
                 let ref = String(chars[(afterClose + 1)..<refEnd])
@@ -1199,7 +1401,6 @@ private final class InlineParser {
             }
         }
 
-        // Shortcut reference link `[label]`
         if linkRefs[label.lowercased()] != nil {
             return BracketLink(label: label, inlineTarget: nil, refKey: label, nextIndex: afterClose)
         }
@@ -1207,10 +1408,22 @@ private final class InlineParser {
         return nil
     }
 
-    private func isSafeURL(_ url: String) -> Bool {
-        let lower = url.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if lower.hasPrefix("javascript:") || lower.hasPrefix("vbscript:") || lower.hasPrefix("data:text/html") {
-            return false
+    /// Strict normalized scheme allowlist: permits http, https, mailto, #anchors, and relative paths.
+    private func isAllowedLinkURL(_ rawURL: String) -> Bool {
+        let stripped = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            .filter { !$0.isNewline && $0 != "\t" }
+        guard !stripped.isEmpty else { return false }
+        if stripped.hasPrefix("#") || stripped.hasPrefix("/") || stripped.hasPrefix("./") || stripped.hasPrefix("../") {
+            return true
+        }
+        // Check if URL has an explicit scheme before any `/`, `?`, or `#`
+        if let colonIdx = stripped.firstIndex(of: ":") {
+            let prefix = stripped[..<colonIdx]
+            let isScheme = !prefix.isEmpty && prefix.allSatisfy { $0.isLetter || $0.isNumber || $0 == "+" || $0 == "-" || $0 == "." }
+            if isScheme {
+                let scheme = prefix.lowercased()
+                return scheme == "http" || scheme == "https" || scheme == "mailto"
+            }
         }
         return true
     }
@@ -1298,7 +1511,6 @@ private final class InlineParser {
                 continue
             }
             if chars[i] == marker {
-                // Skip double delimiter `**`
                 if i + 1 < chars.count && chars[i + 1] == marker {
                     i += 2
                     continue
@@ -1338,14 +1550,12 @@ private func splitURLAndTitle(_ raw: String) -> (String, String?) {
     let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else { return ("", nil) }
 
-    // Angle-bracketed URL `<path with spaces.png> "title"`
     if trimmed.hasPrefix("<"), let closeIdx = trimmed.firstIndex(of: ">") {
         let url = String(trimmed[trimmed.index(after: trimmed.startIndex)..<closeIdx])
         let rest = String(trimmed[trimmed.index(after: closeIdx)...]).trimmingCharacters(in: .whitespaces)
         return (url, extractTitle(rest))
     }
 
-    // Split on first whitespace outside parentheses
     var splitIdx: String.Index?
     var depth = 0
     for idx in trimmed.indices {

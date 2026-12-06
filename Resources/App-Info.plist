@@ -23,7 +23,7 @@
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.developer-tools</string>
     <key>LSMinimumSystemVersion</key>
-    <string>13.0</string>
+    <string>14.0</string>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSPrincipalClass</key>
@@ -45,6 +45,31 @@
                 <array>
                     <string>md</string>
                     <string>markdown</string>
+                </array>
+                <key>public.mime-type</key>
+                <array>
+                    <string>text/markdown</string>
+                    <string>text/x-markdown</string>
+                </array>
+            </dict>
+        </dict>
+    </array>
+    <key>UTExportedTypeDeclarations</key>
+    <array>
+        <dict>
+            <key>UTTypeConformsTo</key>
+            <array>
+                <string>net.daringfireball.markdown</string>
+                <string>public.plain-text</string>
+            </array>
+            <key>UTTypeDescription</key>
+            <string>Markdown Variant Document</string>
+            <key>UTTypeIdentifier</key>
+            <string>com.markpeek.markdown-variant</string>
+            <key>UTTypeTagSpecification</key>
+            <dict>
+                <key>public.filename-extension</key>
+                <array>
                     <string>mdown</string>
                     <string>mkd</string>
                     <string>mkdn</string>
@@ -52,11 +77,6 @@
                     <string>mdx</string>
                     <string>rmd</string>
                     <string>qmd</string>
-                </array>
-                <key>public.mime-type</key>
-                <array>
-                    <string>text/markdown</string>
-                    <string>text/x-markdown</string>
                 </array>
             </dict>
         </dict>

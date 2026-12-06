@@ -83,10 +83,14 @@ private final class DropTargetWebView: WKWebView {
     }
 }
 
-private final class MainWindowController: NSWindowController {
+private final class MainWindowController: NSWindowController, WKNavigationDelegate {
     private let extensionBundleID = "com.markpeek.app.preview"
+    private let renderQueue = DispatchQueue(label: "com.markpeek.app.render", qos: .userInitiated)
+    private let toolQueue = DispatchQueue(label: "com.markpeek.app.tools", qos: .utility)
+
     private var config = MarkPeekConfig.load()
     private var previewFileURL: URL?
+    private var renderGeneration = 0
 
     private let statusDot = NSView()
     private let statusLabel = NSTextField(labelWithString: "Checking…")
@@ -115,7 +119,7 @@ private final class MainWindowController: NSWindowController {
         buildUI()
         syncControlsFromConfig()
         refreshExtensionStatus()
-        renderPreview()
+        scheduleRender()
     }
 
     private func buildUI() {
@@ -171,7 +175,6 @@ private final class MainWindowController: NSWindowController {
             stack.bottomAnchor.constraint(equalTo: docView.bottomAnchor),
         ])
 
-        // Header
         let title = NSTextField(labelWithString: "MarkPeek")
         title.font = .systemFont(ofSize: 20, weight: .semibold)
         let subtitle = NSTextField(wrappingLabelWithString: "Instant Markdown Quick Look for Finder Spacebar. Quit this window once enabled — zero menu bar clutter.")
@@ -181,7 +184,6 @@ private final class MainWindowController: NSWindowController {
         stack.addArrangedSubview(subtitle)
         stack.addArrangedSubview(makeDivider())
 
-        // Extension Status
         stack.addArrangedSubview(makeSectionHeader("EXTENSION STATUS"))
 
         statusDot.wantsLayer = true
@@ -212,7 +214,6 @@ private final class MainWindowController: NSWindowController {
         stack.addArrangedSubview(btnRow)
         stack.addArrangedSubview(makeDivider())
 
-        // Rendering Settings
         stack.addArrangedSubview(makeSectionHeader("RENDERING & IMAGES"))
 
         for cb in [localImagesCheckbox, remoteImagesCheckbox, frontmatterCheckbox, statsCheckbox] {
@@ -221,7 +222,7 @@ private final class MainWindowController: NSWindowController {
             stack.addArrangedSubview(cb)
         }
 
-        let imgNote = NSTextField(wrappingLabelWithString: "Local images load automatically from sibling and Obsidian folders. macOS may prompt once when reading protected folders like Documents or Desktop.")
+        let imgNote = NSTextField(wrappingLabelWithString: "Local images are downsampled to preview resolution automatically. macOS may prompt once for protected folders like Documents or Desktop.")
         imgNote.font = .systemFont(ofSize: 11)
         imgNote.textColor = .secondaryLabelColor
         stack.addArrangedSubview(imgNote)
@@ -241,7 +242,6 @@ private final class MainWindowController: NSWindowController {
         stack.addArrangedSubview(fontRow)
         stack.addArrangedSubview(makeDivider())
 
-        // Test File Section
         stack.addArrangedSubview(makeSectionHeader("TEST PREVIEW"))
         let chooseBtn = NSButton(title: "Choose .md File…", target: self, action: #selector(onChooseFile))
         chooseBtn.bezelStyle = .rounded
@@ -269,15 +269,39 @@ private final class MainWindowController: NSWindowController {
 
     private func buildPreviewPane() -> NSView {
         let wvConfig = WKWebViewConfiguration()
+        wvConfig.defaultWebpagePreferences.allowsContentJavaScript = false
         let wv = DropTargetWebView(frame: .zero, configuration: wvConfig)
+        wv.navigationDelegate = self
         wv.setValue(false, forKey: "drawsBackground")
         wv.onFileDrop = { [weak self] url in
             self?.previewFileURL = url
             self?.sampleButton.isHidden = false
-            self?.renderPreview()
+            self?.scheduleRender()
         }
         webView = wv
         return wv
+    }
+
+    // Restrict host WebView navigation: allow initial HTML load & in-page anchors; open external HTTP(S) links in browser.
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction,
+        decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+    ) {
+        if navigationAction.navigationType == .other {
+            decisionHandler(.allow)
+            return
+        }
+        if let url = navigationAction.request.url {
+            if url.scheme == "about" || url.fragment != nil && url.scheme == nil {
+                decisionHandler(.allow)
+                return
+            }
+            if url.scheme == "https" || url.scheme == "http" || url.scheme == "mailto" {
+                NSWorkspace.shared.open(url)
+            }
+        }
+        decisionHandler(.cancel)
     }
 
     private func makeSectionHeader(_ text: String) -> NSTextField {
@@ -318,43 +342,82 @@ private final class MainWindowController: NSWindowController {
     }
 
     private func persistAndRender() {
-        try? config.save()
-        renderPreview()
+        let snapshot = config
+        toolQueue.async {
+            try? snapshot.save()
+        }
+        scheduleRender()
     }
 
-    private func renderPreview() {
-        let renderer = MarkdownRenderer(config: config)
-        let html: String
-        if let url = previewFileURL,
-           let content = try? String(contentsOf: url, encoding: .utf8) {
-            html = renderer.render(
-                markdown: content,
-                fileName: url.lastPathComponent,
-                baseDirectory: url.deletingLastPathComponent(),
-                embedMode: .dataURI
-            ).html
-        } else {
-            html = renderer.render(
-                markdown: Self.sampleMarkdown,
-                fileName: "README.md",
-                baseDirectory: nil,
-                embedMode: .dataURI
-            ).html
+    private func scheduleRender() {
+        renderGeneration += 1
+        let gen = renderGeneration
+        let snapshotConfig = config
+        let fileURL = previewFileURL
+
+        renderQueue.async { [weak self] in
+            let renderer = MarkdownRenderer(config: snapshotConfig)
+            let html: String
+
+            if let url = fileURL {
+                do {
+                    let loaded = try DocumentLoader.load(from: url)
+                    let notice: String? = loaded.wasTruncated
+                        ? "Showing the first \(loaded.maxBytes / (1024 * 1024)) MB of \(url.lastPathComponent)."
+                        : nil
+                    html = renderer.render(
+                        markdown: loaded.text,
+                        fileName: url.lastPathComponent,
+                        baseDirectory: url.deletingLastPathComponent(),
+                        embedMode: .dataURI,
+                        inputTruncationNotice: notice,
+                        retainBodyHTML: false
+                    ).html
+                } catch {
+                    let errorMD = "> [!CAUTION] Could not read file\n> Failed to open `\(url.lastPathComponent)`: \(error.localizedDescription)\n"
+                    html = renderer.render(
+                        markdown: errorMD,
+                        fileName: url.lastPathComponent,
+                        baseDirectory: nil,
+                        embedMode: .dataURI,
+                        retainBodyHTML: false
+                    ).html
+                }
+            } else {
+                html = renderer.render(
+                    markdown: Self.sampleMarkdown,
+                    fileName: "README.md",
+                    baseDirectory: nil,
+                    embedMode: .dataURI,
+                    retainBodyHTML: false
+                ).html
+            }
+
+            DispatchQueue.main.async {
+                guard let self, self.renderGeneration == gen else { return }
+                self.webView.loadHTMLString(html, baseURL: nil)
+            }
         }
-        webView.loadHTMLString(html, baseURL: nil)
     }
 
     @objc private func onEnableAndRefresh() {
-        if let plugInsURL = Bundle.main.builtInPlugInsURL {
-            let appexURL = plugInsURL.appendingPathComponent("MarkPeekPreview.appex")
-            if FileManager.default.fileExists(atPath: appexURL.path) {
-                _ = runTool("/usr/bin/pluginkit", arguments: ["-a", appexURL.path])
+        statusLabel.stringValue = "Updating…"
+        let bundleID = extensionBundleID
+        let appexPath = Bundle.main.builtInPlugInsURL?
+            .appendingPathComponent("MarkPeekPreview.appex").path
+
+        toolQueue.async { [weak self] in
+            guard let self else { return }
+            if let appexPath, FileManager.default.fileExists(atPath: appexPath) {
+                _ = self.runTool("/usr/bin/pluginkit", arguments: ["-a", appexPath])
+            }
+            _ = self.runTool("/usr/bin/pluginkit", arguments: ["-e", "use", "-i", bundleID])
+            _ = self.runTool("/usr/bin/qlmanage", arguments: ["-r"])
+            _ = self.runTool("/usr/bin/qlmanage", arguments: ["-r", "cache"])
+            DispatchQueue.main.async {
+                self.refreshExtensionStatus()
             }
         }
-        _ = runTool("/usr/bin/pluginkit", arguments: ["-e", "use", "-i", extensionBundleID])
-        _ = runTool("/usr/bin/qlmanage", arguments: ["-r"])
-        _ = runTool("/usr/bin/qlmanage", arguments: ["-r", "cache"])
-        refreshExtensionStatus()
     }
 
     @objc private func onOpenSettings() {
@@ -376,34 +439,55 @@ private final class MainWindowController: NSWindowController {
         if panel.runModal() == .OK, let url = panel.url {
             previewFileURL = url
             sampleButton.isHidden = false
-            renderPreview()
+            scheduleRender()
         }
     }
 
     @objc private func onResetSample() {
         previewFileURL = nil
         sampleButton.isHidden = true
-        renderPreview()
+        scheduleRender()
     }
 
     private func refreshExtensionStatus() {
-        let output = runTool("/usr/bin/pluginkit", arguments: ["-m", "-v", "-i", extensionBundleID])
-        if output.contains("+\t\(extensionBundleID)") || output.contains("+ \(extensionBundleID)") {
-            statusDot.layer?.backgroundColor = NSColor.systemGreen.cgColor
-            statusLabel.stringValue = "Active in Quick Look"
-            statusDetail.stringValue = "Press Spacebar on any .md file in Finder. You can close this window."
-        } else if output.contains(extensionBundleID) {
-            statusDot.layer?.backgroundColor = NSColor.systemOrange.cgColor
-            statusLabel.stringValue = "Registered (Disabled)"
-            statusDetail.stringValue = "Click Enable & Refresh, or toggle MarkPeek Quick Look on in System Settings → Login Items & Extensions → Quick Look."
-        } else {
-            statusDot.layer?.backgroundColor = NSColor.secondaryLabelColor.cgColor
-            statusLabel.stringValue = "Not Registered Yet"
-            statusDetail.stringValue = "Make sure MarkPeek.app is in /Applications, then click Enable & Refresh."
+        let bundleID = extensionBundleID
+        toolQueue.async { [weak self] in
+            guard let self else { return }
+            let result = self.runTool("/usr/bin/pluginkit", arguments: ["-m", "-v", "-i", bundleID])
+            let parsed = PluginStatusParser.parse(output: result.output, exitCode: result.exitCode, bundleID: bundleID)
+            DispatchQueue.main.async {
+                self.applyExtensionStatus(parsed)
+            }
         }
     }
 
-    private func runTool(_ path: String, arguments: [String]) -> String {
+    private func applyExtensionStatus(_ status: PluginRegistrationStatus) {
+        switch status {
+        case .enabled(let path):
+            statusDot.layer?.backgroundColor = NSColor.systemGreen.cgColor
+            statusLabel.stringValue = "Enabled in Quick Look"
+            let pathNote = path.map { " (\($0.hasPrefix("/Applications/") ? "/Applications" : "custom path"))" } ?? ""
+            statusDetail.stringValue = "Press Spacebar on a .md file in Finder to verify\(pathNote). You can close this window."
+        case .defaultState:
+            statusDot.layer?.backgroundColor = NSColor.systemBlue.cgColor
+            statusLabel.stringValue = "Registered (Default)"
+            statusDetail.stringValue = "Click Enable & Refresh to explicitly elect MarkPeek in Quick Look."
+        case .disabled:
+            statusDot.layer?.backgroundColor = NSColor.systemOrange.cgColor
+            statusLabel.stringValue = "Registered (Disabled)"
+            statusDetail.stringValue = "Click Enable & Refresh, or toggle MarkPeek Quick Look on in System Settings → Login Items & Extensions → Quick Look."
+        case .notRegistered:
+            statusDot.layer?.backgroundColor = NSColor.secondaryLabelColor.cgColor
+            statusLabel.stringValue = "Not Registered Yet"
+            statusDetail.stringValue = "Install MarkPeek.app into /Applications, then click Enable & Refresh."
+        case .queryFailed(let err):
+            statusDot.layer?.backgroundColor = NSColor.systemRed.cgColor
+            statusLabel.stringValue = "Status Check Failed"
+            statusDetail.stringValue = err
+        }
+    }
+
+    private func runTool(_ path: String, arguments: [String]) -> (output: String, exitCode: Int32) {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: path)
         process.arguments = arguments
@@ -412,10 +496,12 @@ private final class MainWindowController: NSWindowController {
         process.standardError = pipe
         do {
             try process.run()
+            // Drain pipe BEFORE waitUntilExit to avoid pipe buffer deadlocks.
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
             process.waitUntilExit()
-            return String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            return (String(data: data, encoding: .utf8) ?? "", process.terminationStatus)
         } catch {
-            return ""
+            return (error.localizedDescription, -1)
         }
     }
 
@@ -436,18 +522,18 @@ private final class MainWindowController: NSWindowController {
     ## Features at a Glance
 
     - [x] Pure-Swift GFM parser + syntax highlighting
-    - [x] YAML / TOML frontmatter card
+    - [x] YAML / TOML frontmatter bar
     - [x] GitHub alerts & Obsidian [[wikilinks]]
-    - [x] Local relative & Obsidian image attachments
+    - [x] Automatic ImageIO-downsampled local images
     - [ ] Zero Electron, zero menu bar icons
 
     ### Code & Diff Highlighting
 
     ```swift
     func providePreview(for request: QLFilePreviewRequest) async throws -> QLPreviewReply {
-        let renderer = MarkdownRenderer(config: .load())
-        return QLPreviewReply(dataOfContentType: .html, contentSize: CGSize(width: 860, height: 1000)) { _ in
-            Data(renderer.render(markdown: source).html.utf8)
+        QLPreviewReply(dataOfContentType: .html, contentSize: CGSize(width: 860, height: 1000)) { _ in
+            let loaded = try DocumentLoader.load(from: request.fileURL)
+            return Data(MarkdownRenderer(config: .load()).render(markdown: loaded.text).html.utf8)
         }
     }
     ```

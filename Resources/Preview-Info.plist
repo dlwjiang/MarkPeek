@@ -21,7 +21,7 @@
     <key>CFBundleVersion</key>
     <string>1</string>
     <key>LSMinimumSystemVersion</key>
-    <string>13.0</string>
+    <string>14.0</string>
     <key>NSExtension</key>
     <dict>
         <key>NSExtensionAttributes</key>
@@ -34,6 +34,7 @@
                 <string>public.markdown</string>
                 <string>net.ia.markdown</string>
                 <string>com.unknown.md</string>
+                <string>com.markpeek.markdown-variant</string>
                 <string>org.quarto.qmarkdown</string>
                 <string>com.rstudio.rmarkdown</string>
                 <string>dyn.ah62d4rv4ge8043a</string>

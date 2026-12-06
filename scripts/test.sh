@@ -19,8 +19,12 @@ swiftc \
   -sdk "$SDK_PATH" \
   -target "$TARGET" \
   -framework Foundation \
+  -framework CoreGraphics \
+  -framework ImageIO \
   -framework UniformTypeIdentifiers \
   "$ROOT_DIR/Sources/MarkPeekCore/Config.swift" \
+  "$ROOT_DIR/Sources/MarkPeekCore/DocumentLoader.swift" \
+  "$ROOT_DIR/Sources/MarkPeekCore/PluginStatus.swift" \
   "$ROOT_DIR/Sources/MarkPeekCore/ImageResolver.swift" \
   "$ROOT_DIR/Sources/MarkPeekCore/SyntaxHighlighter.swift" \
   "$ROOT_DIR/Sources/MarkPeekCore/MarkdownParser.swift" \

@@ -7,10 +7,12 @@ public enum HTMLTheme {
         fileName: String?,
         frontmatter: [FrontmatterEntry],
         stats: DocumentStats?,
+        truncationNotice: String? = nil,
         config: MarkPeekConfig
     ) -> String {
         let metaBarHTML = renderMetaBar(fileName: fileName, stats: stats)
         let frontmatterHTML = renderFrontmatter(frontmatter)
+        let noticeHTML = renderTruncationNotice(truncationNotice)
 
         return """
         <!doctype html>
@@ -31,9 +33,20 @@ public enum HTMLTheme {
             <article class="mp-content">
               \(bodyHTML)
             </article>
+            \(noticeHTML)
           </main>
         </body>
         </html>
+        """
+    }
+
+    private static func renderTruncationNotice(_ notice: String?) -> String {
+        guard let notice, !notice.isEmpty else { return "" }
+        return """
+        <footer class="mp-truncation-banner">
+          <span class="mp-callout-icon">ⓘ</span>
+          <span>\(escapeHTML(notice))</span>
+        </footer>
         """
     }
 
@@ -510,6 +523,24 @@ public enum HTMLTheme {
           font-family: "SF Mono", ui-monospace, Menlo, monospace;
           font-size: 0.78em;
           padding: 0 2px;
+        }
+        .mp-table-note {
+          font-size: 12px;
+          color: var(--text-subtle);
+          margin-top: -0.6em;
+        }
+        .mp-truncation-banner {
+          display: flex;
+          align-items: baseline;
+          gap: 8px;
+          margin-top: 24px;
+          padding: 10px 14px;
+          border-radius: 8px;
+          background: var(--callout-note-bg);
+          border: 1px solid var(--callout-note-border);
+          color: var(--callout-note-fg);
+          font-size: 12.5px;
+          line-height: 1.45;
         }
         """
     }
